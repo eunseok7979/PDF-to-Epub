@@ -1,0 +1,375 @@
+"""
+PDF-to-EPUB 파이프라인 - 1단계: PDF → Markdown
+PDF를 청크로 분할하여 Qwen API로 마크다운 추출
+
+- 각 페이지 이미지 앞에 [PAGE p{n}] 라벨을 넣어 실제 페이지 번호를 모델에 전달
+  (멀티 청크에서 플레이스홀더 페이지 번호가 1부터 다시 시작하는 버그 방지)
+- 응답이 max_tokens에 잘리면 청크를 반으로 나눠 자동 재시도
+- 청크별 결과를 <책이름>_chunks/ 에 저장, 재실행 시 완료된 청크는 건너뜀 (resume)
+- 각 페이지를 위→아래 가로 띠(strip)로 잘라 보냄. 서버가 이미지 1장을 약 340토큰으로
+  줄이므로, 띠로 나누면 띠마다 토큰을 받아 실제 해상도가 올라감 (6띠: 92% → 99%)
+- 모델의 thinking(추론)을 기본으로 끔: 속도 약 3배, 정확도도 상승
+
+사용법:
+    python stage1_pdf_to_md.py "책이름.pdf"
+    python stage1_pdf_to_md.py "책이름.pdf" --api-base http://100.68.8.116:8080/v1 --api-key KEY --strips 1 --chunk-size 2
+    python stage1_pdf_to_md.py "책이름.pdf" --strips 4 --chunk-size 12
+    python stage1_pdf_to_md.py "책이름.pdf" --pages 1-8 --chunk-size 4   # 테스트용
+"""
+import argparse
+import base64
+import io
+import re
+import sys
+import time
+from collections import deque
+from pathlib import Path
+
+import fitz  # PyMuPDF
+from openai import OpenAI
+from PIL import Image
+
+# Windows 콘솔(cp949)에서 이모지 출력 크래시 방지
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+# ── 설정 ──────────────────────────────────────────────
+DEFAULT_API_BASE = "http://100.114.30.82:8081/v1"
+DEFAULT_CHUNK_SIZE = 8     # 6띠 기준: 8쪽 x 6띠 x ~340토큰 ≈ 16K 입력
+DEFAULT_DPI = 300          # 띠로 자르므로 원본은 고해상도로 렌더링
+DEFAULT_STRIPS = 6
+STRIP_OVERLAP = 0.03       # 띠 경계에서 줄이 잘리지 않도록 페이지 높이의 3%씩 겹침
+DEFAULT_MAX_TOKENS = 16384
+
+SYSTEM_PROMPT = """당신은 스캔된 단행본 PDF를 Markdown으로 변환하는 전문가입니다.
+
+각 페이지 이미지 바로 앞에는 [PAGE p번호] 형식으로 그 페이지의 실제 페이지 번호가 표시되어 있습니다.
+한 페이지가 여러 장의 가로 띠 이미지로 나뉘어 있으면, 그 띠들은 위에서 아래 순서이며 경계가 약간 겹칩니다.
+겹친 줄은 한 번만 적고, 띠들을 이어 한 페이지로 변환하세요.
+
+## 작업 규칙
+1. 텍스트를 정확하게 추출하여 Markdown으로 변환하세요.
+2. 제목은 #, 소제목은 ##, 소소제목은 ### 으로 표시하세요.
+3. **삽화, 지도, 그림, 사진, 도표가 있는 위치에 반드시 다음 형식의 플레이스홀더를 삽입하세요:**
+   `![IMAGE:p{페이지번호}:{설명}]()`
+   - 페이지번호는 반드시 그 이미지 바로 앞에 표시된 [PAGE p번호]의 번호를 그대로 사용하세요.
+   - 예시: [PAGE p57] 페이지에 지도가 있으면 → `![IMAGE:p57:중국 서부 지도]()`
+4. 각주는 본문에 [^1] 형식으로 표시하고, 각주 내용은 해당 위치 아래에 `[^1]: 내용` 형식으로 적으세요. 각주 내용을 일반 문단으로 섞지 마세요.
+5. 원본의 페이지 번호, 머리말, 꼬리말은 제외하세요.
+6. 빈 페이지는 건너뛰세요.
+7. [PAGE p번호] 라벨 자체는 출력에 포함하지 마세요. 플레이스홀더의 페이지번호에만 사용하세요.
+
+## 중요
+- 삽화를 절대 무시하지 마세요. 텍스트가 아닌 시각적 요소(지도, 그림, 사진, 도표, 삽화)가 보이면 반드시 플레이스홀더를 넣으세요.
+- 삽화의 캡션이 있으면 플레이스홀더 아래에 *이탤릭*으로 표시하세요.
+- 표지, 판권 페이지 등도 적절히 변환하세요.
+
+아래 이미지들은 연속된 페이지입니다. Markdown으로 변환하세요."""
+
+
+def split_strips(img: Image.Image, n: int) -> list[Image.Image]:
+    """Split a page image into n horizontal strips with slight overlap."""
+    if n <= 1:
+        return [img]
+    w, h = img.size
+    step, ov = h / n, int(h * STRIP_OVERLAP)
+    return [img.crop((0, max(0, int(i * step) - ov), w, min(h, int((i + 1) * step) + ov)))
+            for i in range(n)]
+
+
+def pdf_pages_to_base64(pdf_path: str, start: int, end: int, dpi: int,
+                        strips: int = 1) -> list[dict]:
+    """PDF 페이지 범위를 base64 JPEG 리스트로 변환. start/end는 1-based.
+    각 항목의 "strips"는 그 페이지를 위→아래로 자른 띠 이미지들의 base64 리스트."""
+    doc = fitz.open(pdf_path)
+    total = len(doc)
+    end = min(end, total)
+    images = []
+    mat = fitz.Matrix(dpi / 72, dpi / 72)
+    for i in range(start - 1, end):
+        pix = doc[i].get_pixmap(matrix=mat)
+        page_img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        b64s = []
+        for part in split_strips(page_img, strips):
+            buf = io.BytesIO()
+            part.save(buf, "JPEG", quality=92)
+            b64s.append(base64.b64encode(buf.getvalue()).decode("utf-8"))
+        images.append({"page_num": i + 1, "strips": b64s})
+    doc.close()
+    return images
+
+
+def call_qwen(client: OpenAI, images: list[dict], chunk_label: str,
+              max_tokens: int, thinking: bool = False) -> tuple[str, bool]:
+    """이미지 리스트를 Qwen API에 보내고 (마크다운, 잘림여부)를 반환.
+    각 페이지의 띠 이미지들 앞에 실제 페이지 번호 라벨을 삽입한다."""
+    content = [{"type": "text", "text": SYSTEM_PROMPT}]
+    for img in images:
+        content.append({"type": "text", "text": f"[PAGE p{img['page_num']}]"})
+        for b64 in img["strips"]:
+            content.append({
+                "type": "image_url",
+                "image_url": {"url": f"data:image/jpeg;base64,{b64}"}
+            })
+
+    print(f"  → API 호출 중 ({chunk_label})...", end="", flush=True)
+    t0 = time.time()
+
+    response = client.chat.completions.create(
+        model="qwen3",
+        messages=[{"role": "user", "content": content}],
+        max_tokens=max_tokens,
+        temperature=0,
+        extra_body={"chat_template_kwargs": {"enable_thinking": thinking}},
+    )
+
+    elapsed = time.time() - t0
+    choice = response.choices[0]
+    result = choice.message.content or ""
+    truncated = choice.finish_reason == "length"
+    status = " ⚠️ 잘림" if truncated else ""
+    print(f" {elapsed:.1f}초, {len(result)}자{status}")
+    return result, truncated
+
+
+def strip_page_labels(md: str) -> str:
+    """모델이 규칙을 어기고 출력에 남긴 [PAGE p..] 라벨 제거"""
+    return re.sub(r"^\s*\[PAGE p\d+\]\s*$\n?", "", md, flags=re.MULTILINE)
+
+
+def normalize_placeholders(md: str) -> str:
+    """모델이 빈 괄호를 빼먹은 플레이스홀더(![IMAGE:p5:설명])에 ()를 붙여 정규화"""
+    return re.sub(r"(!\[IMAGE:p\d+:[^\]]*\])(?!\()", r"\1()", md)
+
+
+def validate_placeholders(md: str, start: int, end: int, chunk_label: str) -> None:
+    """플레이스홀더 페이지 번호가 청크 범위를 벗어나면 경고"""
+    nums = [int(n) for n in re.findall(r"!\[IMAGE:p(\d+):", md)]
+    bad = [n for n in nums if not (start <= n <= end)]
+    if bad:
+        print(f"  ⚠️ 경고 ({chunk_label}): 범위 밖 플레이스홀더 페이지 번호 {bad} "
+              f"(유효 범위 p{start}~p{end})")
+
+
+SENTENCE_END = re.compile(r"[.?!。…”’\"')\]]\s*$|^\s*(#|!\[|\[\^)", re.M)
+
+
+# 낱말 첫머리로는 잘 오지 않는 어미·조사 첫 글자. 끊긴 뒤쪽이 이걸로 시작하면 낱말 중간에서
+# 끊긴 것으로 본다 (있었|다, 하였|으니). 텍스트 레이어는 줄 끝을 모두 줄바꿈으로만 적어서 판단에 못 쓴다.
+_CONT_SOLO = set("다고며면서니지게는은을를에의도로와과요까네라던든")
+_CONT_PAIR = {"으니", "으며", "으면", "으나", "니다", "었다", "였다", "았다", "는다", "였고", "었고", "에서", "으로", "에게", "까지", "부터"}
+
+
+def glue_sep(left: str, right: str) -> str:
+    """Separator for re-joining text cut mid-sentence: '' inside a word, ' ' between words."""
+    lt, rt = left.rstrip(), right.lstrip()
+    if not lt or not rt or not ("가" <= lt[-1] <= "힣") or not ("가" <= rt[0] <= "힣"):
+        return " "
+    head = re.match(r"[가-힣]+", rt).group()
+    # 뒤 조각이 어미/조사 한 덩어리(다. / 으니 / 고)로 끝나면 앞말에 붙는 꼬리다
+    if (len(head) == 1 and head in _CONT_SOLO) or head in _CONT_PAIR:
+        return ""
+    return " "
+
+
+def tidy_md(md: str) -> str:
+    """Fix two recurring OCR layout artefacts.
+
+    - a running page number read as a heading ('# 35') in the middle of a paragraph:
+      drop it and re-join the two halves of the paragraph
+    - a verb ending split off at a line break ('깨뜨렸 다.', '것이옵니 다.')
+    """
+    def rejoin(m):
+        left, right = m.group(1), m.group(2)
+        if SENTENCE_END.search(left):
+            return left + "\n\n" + right
+        return left + glue_sep(left, right) + right
+    md = re.sub(r"(\S+)[ \t]*\n\s*#{1,6}\s*\d{1,4}\s*\n\s*(\S+)", rejoin, md)
+    md = re.sub(r"^#{1,6}\s*\d{1,4}\s*$\n?", "", md, flags=re.M)  # leftovers at chunk edges
+    # 받침 ㅆ인 글자나 '니' 뒤에 떨어진 '다' (했 다 / 였 다 / 옵니 다)
+    md = re.sub(r"([가-힣])\s+(다[.?!,”’\"']|다$)",
+                lambda m: m.group(1) + m.group(2)
+                if (ord(m.group(1)) - 0xAC00) % 28 == 20 or m.group(1) == "니" else m.group(0),
+                md, flags=re.M)
+    return md
+
+
+def join_chunks(parts: list[str]) -> str:
+    """Join chunk outputs; glue a paragraph that was cut at a chunk boundary.
+
+    If a chunk ends mid-sentence (no closing punctuation) and the next chunk
+    starts with plain text, the two pieces belong to the same paragraph.
+    """
+    out = ""
+    for md in parts:
+        md = md.strip()
+        if not md:
+            continue
+        if not out:
+            out = md
+            continue
+        last_line = out.rsplit("\n", 1)[-1]
+        first_line = md.split("\n", 1)[0]
+        if (last_line.strip() and not SENTENCE_END.search(last_line)
+                and first_line.strip() and not re.match(r"\s*(#|!\[|\[\^|[-—―]\s)", first_line)):
+            out = out.rstrip(" ") + glue_sep(out, md) + md
+        else:
+            out += "\n\n" + md
+    return tidy_md(out)
+
+
+def parse_pages_arg(pages: str, total: int) -> tuple[int, int]:
+    """'5' 또는 '1-8' 형식을 (start, end)로 변환"""
+    m = re.fullmatch(r"(\d+)(?:-(\d+))?", pages.strip())
+    if not m:
+        print(f"오류: --pages 형식이 잘못됨: {pages} (예: 5 또는 1-8)")
+        sys.exit(1)
+    start = int(m.group(1))
+    end = int(m.group(2)) if m.group(2) else start
+    return max(1, start), min(end, total)
+
+
+
+def keep_awake() -> None:
+    """Ask Windows not to sleep while this process runs (no-op elsewhere)."""
+    if sys.platform == "win32":
+        import ctypes
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="PDF → Markdown (Qwen API)")
+    parser.add_argument("pdf_path", help="PDF 파일 경로")
+    parser.add_argument("--api-base", default=DEFAULT_API_BASE, help="Qwen API base URL")
+    parser.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE, help="청크당 페이지 수")
+    parser.add_argument("--dpi", type=int, default=DEFAULT_DPI, help="이미지 DPI")
+    parser.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS, help="응답 최대 토큰")
+    parser.add_argument("--pages", help="처리할 페이지 범위 (예: 1-8), 생략 시 전체")
+    parser.add_argument("--fresh", action="store_true", help="저장된 청크 결과 무시하고 처음부터")
+    parser.add_argument("--strips", type=int, default=DEFAULT_STRIPS,
+                        help=f"페이지당 가로 띠 수 (기본: {DEFAULT_STRIPS}, 1이면 자르지 않음)")
+    parser.add_argument("--thinking", action="store_true", help="모델 thinking(추론) 켜기 (기본: 끔)")
+    parser.add_argument("--api-key", default="not-needed", help="API 키 (필요한 서버만)")
+    args = parser.parse_args()
+    keep_awake()
+
+    pdf_path = Path(args.pdf_path)
+    if not pdf_path.exists():
+        print(f"오류: 파일을 찾을 수 없습니다: {pdf_path}")
+        sys.exit(1)
+
+    doc = fitz.open(str(pdf_path))
+    total_pages = len(doc)
+    doc.close()
+
+    first, last = (parse_pages_arg(args.pages, total_pages) if args.pages
+                   else (1, total_pages))
+
+    print(f"PDF: {pdf_path.name}")
+    print(f"총 {total_pages}페이지 중 p{first}~p{last} 처리, {args.chunk_size}페이지씩 청크 분할")
+    print(f"DPI: {args.dpi}, 띠: {args.strips}, thinking: {'켬' if args.thinking else '끔'}, "
+          f"max_tokens: {args.max_tokens}, API: {args.api_base}")
+    print()
+
+    # 청크별 중간 결과 저장 폴더 (resume용)
+    chunks_dir = pdf_path.parent / f"{pdf_path.stem}_chunks"
+    chunks_dir.mkdir(exist_ok=True)
+
+    # 초기 청크 분할
+    queue = deque()
+    for start in range(first, last + 1, args.chunk_size):
+        end = min(start + args.chunk_size - 1, last)
+        queue.append((start, end))
+
+    print(f"초기 청크 {len(queue)}개: {list(queue)}")
+    print()
+
+    client = OpenAI(base_url=args.api_base, api_key=args.api_key, timeout=1800.0)
+
+    # API 연결 확인 (서버가 죽어 있으면 청크 분할 재시도가 무의미하므로 먼저 중단)
+    try:
+        client.models.list()
+    except Exception as e:
+        print(f"오류: API 서버에 연결할 수 없습니다 ({args.api_base}): {e}")
+        sys.exit(1)
+
+    results = []  # (start, end, markdown)
+    done_count = 0
+
+    while queue:
+        start, end = queue.popleft()
+        chunk_label = f"p{start}-{end}"
+        chunk_file = chunks_dir / f"p{start:04d}-p{end:04d}.md"
+
+        if chunk_file.exists() and not args.fresh:
+            print(f"[skip] {chunk_label}: 저장된 결과 사용 ({chunk_file.name})")
+            results.append((start, end, chunk_file.read_text(encoding="utf-8")))
+            continue
+
+        done_count += 1
+        print(f"[{done_count}] 페이지 {start}~{end} 처리 중... (남은 청크 {len(queue)}개)")
+
+        print(f"  → 이미지 변환 중...", end="", flush=True)
+        images = pdf_pages_to_base64(str(pdf_path), start, end, args.dpi, args.strips)
+        print(f" {len(images)}페이지")
+
+        try:
+            md, truncated = call_qwen(client, images, chunk_label, args.max_tokens, args.thinking)
+        except Exception as e:
+            if end > start:
+                mid = (start + end) // 2
+                print(f"  ❌ API 오류: {e}")
+                print(f"  → 청크 분할 재시도: p{start}-{mid} / p{mid+1}-{end}")
+                queue.appendleft((mid + 1, end))
+                queue.appendleft((start, mid))
+                continue
+            # 단일 페이지: 일시적 서버 장애일 수 있으므로 60초 간격으로 2회 재시도
+            print(f"  ❌ API 오류 (단일 페이지): {e}")
+            md = None
+            for attempt in (1, 2):
+                print(f"  → 60초 후 재시도 {attempt}/2...")
+                time.sleep(60)
+                try:
+                    md, truncated = call_qwen(client, images, chunk_label, args.max_tokens, args.thinking)
+                    break
+                except Exception as e2:
+                    print(f"  ❌ 재시도 실패: {e2}")
+            if md is None:
+                md = f"\n\n<!-- ERROR: page p{start} failed: {e} -->\n\n"
+                results.append((start, end, md))
+                print()
+                continue
+
+        if truncated and end > start:
+            mid = (start + end) // 2
+            print(f"  → 응답이 잘려서 청크 분할 재시도: p{start}-{mid} / p{mid+1}-{end}")
+            queue.appendleft((mid + 1, end))
+            queue.appendleft((start, mid))
+            continue
+        if truncated:
+            print(f"  ⚠️ 단일 페이지인데도 응답이 잘림 (p{start}). 결과를 그대로 사용합니다.")
+
+        md = strip_page_labels(md)
+        validate_placeholders(md, start, end, chunk_label)
+        chunk_file.write_text(md, encoding="utf-8")
+        results.append((start, end, md))
+        print()
+
+    # 페이지 순서대로 합치기 (저장된 청크 포함 전체 정규화)
+    results.sort(key=lambda r: r[0])
+    final_md = join_chunks([normalize_placeholders(md) for _, _, md in results])
+
+    output_path = pdf_path.with_suffix(".md")
+    output_path.write_text(final_md, encoding="utf-8")
+    print(f"✅ 완료: {output_path}")
+    print(f"   총 {len(final_md):,}자, 청크 {len(results)}개")
+
+    placeholders = re.findall(r"!\[IMAGE:p(\d+):([^\]]*)\]\(\)", final_md)
+    print(f"   삽화 플레이스홀더: {len(placeholders)}개")
+    for p, desc in placeholders:
+        print(f"     - p{p}: {desc}")
+
+
+if __name__ == "__main__":
+    main()
