@@ -184,6 +184,15 @@ def tidy_md(md: str) -> str:
         if SENTENCE_END.search(left):
             return left + "\n\n" + right
         return left + glue_sep(left, right) + right
+    # a page number written as a footnote ('[^1]: 75'): drop the nearest preceding
+    # reference '[^1]' too, then treat the definition line like a page-number heading
+    for m in reversed(list(re.finditer(r"^\[\^(\w+)\]:\s*\d{1,4}\s*$", md, flags=re.M))):
+        ref = md.rfind(f"[^{m.group(1)}]", 0, m.start())
+        md = md[:m.start()] + "# 0" + md[m.end():]
+        if ref >= 0 and md[ref + len(m.group(1)) + 3:ref + len(m.group(1)) + 4] != ":":
+            md = md[:ref] + md[ref + len(m.group(1)) + 3:]
+    # a horizontal rule at a page break inside the text (kept before a heading)
+    md = re.sub(r"^---\s*$(?=\s*\n\s*[^#\s])", "# 0", md, flags=re.M)
     md = re.sub(r"(\S+)[ \t]*\n\s*#{1,6}\s*\d{1,4}\s*\n\s*(\S+)", rejoin, md)
     md = re.sub(r"^#{1,6}\s*\d{1,4}\s*$\n?", "", md, flags=re.M)  # leftovers at chunk edges
     # 받침 ㅆ인 글자나 '니' 뒤에 떨어진 '다' (했 다 / 였 다 / 옵니 다)

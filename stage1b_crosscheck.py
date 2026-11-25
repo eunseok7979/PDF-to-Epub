@@ -390,8 +390,14 @@ def apply(pdf: Path):
         md = path.read_text(encoding="utf-8")
         for it in sorted(by_chunk.get(path.name, []), key=lambda x: -x["b_start"]):
             new = it["final"]
+            old = md[it["b_start"]:it["b_end"]]
             if it["b_start"] == it["b_end"] and new:   # insertion
                 new = new + " "
+            elif new and re.fullmatch(r"#{1,6}|[-*>]|\d+\.", old.strip()):
+                # 8081 had only a Markdown marker here (e.g. the '#' of a chapter heading
+                # whose preceding page it skipped): put the missing text in its own
+                # paragraph before the marker instead of replacing the marker
+                new = new + "\n\n" + old
             md = md[:it["b_start"]] + new + md[it["b_end"]:]
             n_changed += 1
         md = re.sub(r"[ \t]{2,}", " ", md)
