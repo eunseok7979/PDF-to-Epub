@@ -15,9 +15,14 @@ PDF를 청크로 분할하여 Qwen API로 마크다운 추출
     python stage1_pdf_to_md.py "책이름.pdf" --api-base http://100.68.8.116:8080/v1 --api-key KEY --strips 1 --chunk-size 2
     python stage1_pdf_to_md.py "책이름.pdf" --strips 4 --chunk-size 12
     python stage1_pdf_to_md.py "책이름.pdf" --pages 1-8 --chunk-size 4   # 테스트용
+    python stage1_pdf_to_md.py "책이름.pdf" --glue-api none   # 띄어쓰기 LLM 끄고 규칙만
+
+청크를 이을 때 줄·쪽이 바뀌어 끊긴 자리의 띄어쓰기는 로컬 텍스트 LLM(GLUE_API_BASE)이
+판단한다. 서버가 없거나 답이 이상하면 규칙(glue_sep)으로 판단한다.
 """
 import argparse
 import base64
+import difflib
 import io
 import re
 import sys
@@ -152,6 +157,7 @@ def validate_placeholders(md: str, start: int, end: int, chunk_label: str) -> No
 
 
 SENTENCE_END = re.compile(r"[.?!。…”’\"')\]]\s*$|^\s*(#|!\[|\[\^)", re.M)
+PAGE_MARK = "<!--page-->"  # a page break kept while joining; removed at the end
 
 
 # 낱말 첫머리로는 잘 오지 않는 어미·조사 첫 글자. 끊긴 뒤쪽이 이걸로 시작하면 낱말 중간에서
@@ -172,6 +178,73 @@ def glue_sep(left: str, right: str) -> str:
     return " "
 
 
+# Local text LLM that decides spacing where a line or page break cut the text.
+# glue_sep only knows endings/particles, so a word split like '정치|론』' got a space.
+GLUE_API_BASE = "http://100.122.5.105:8082/v1"
+GLUE_CONTEXT = 25  # characters of context on each side of the break
+_glue = {"base": GLUE_API_BASE, "client": None, "off": False, "llm": 0, "rule": 0}
+
+
+def set_glue_api(base: "str | None") -> None:
+    """Point the spacing LLM at another server; None or 'none' turns it off."""
+    off = not base or base.lower() == "none"
+    _glue.update(base=None if off else base, client=None, off=off)
+
+
+def _glue_llm(left: str, right: str) -> "str | None":
+    """Ask the LLM to rewrite the two pieces joined; read the space at the break.
+
+    Returns '' or ' ', or None when the server is unavailable or the answer changed
+    any character other than spaces (then the caller falls back to glue_sep).
+    """
+    if _glue["off"]:
+        return None
+    if _glue["client"] is None:
+        _glue["client"] = OpenAI(base_url=_glue["base"], api_key="not-needed", timeout=60.0)
+    prompt = ("스캔한 책을 옮겨 적다가 줄이 바뀐 자리에서 글이 두 조각으로 끊겼다. "
+              "두 조각을 한국어 맞춤법에 맞는 띄어쓰기로 이어서 한 줄로 그대로 다시 써라. "
+              "글자는 하나도 바꾸거나 더하지 말고, 설명 없이 이어 쓴 글만 답하라.\n"
+              f"앞 조각: {left}\n뒤 조각: {right}")
+    try:
+        r = _glue["client"].chat.completions.create(
+            model="local", messages=[{"role": "user", "content": prompt}],
+            max_tokens=200, temperature=0,
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}})
+        out = (r.choices[0].message.content or "").strip().strip('"')
+    except Exception as e:
+        print(f"\n  ⚠️ 띄어쓰기 판단 LLM 오류 ({_glue['base']}): {e}\n"
+              f"     → 이후는 규칙(glue_sep)으로 판단합니다.")
+        _glue["off"] = True
+        return None
+    if out.replace(" ", "") != (left + right).replace(" ", ""):
+        return None
+    n, k, seen = len(left.replace(" ", "")), 0, 0
+    while seen < n:
+        seen += out[k] != " "
+        k += 1
+    return " " if out[k:k + 1] == " " else ""
+
+
+def decide_glue(left: str, right: str) -> str:
+    """Separator for text cut at a line/page break.
+
+    glue_sep's join (the rest is a lone ending/particle: '것이|다.') is reliable and
+    kept; only where it would put a space does the LLM decide ('정치|론』').
+    """
+    lt, rt = left.rstrip(), right.lstrip()
+    rule = glue_sep(left, right)
+    if rule == " " and lt and rt and "가" <= lt[-1] <= "힣" and "가" <= rt[0] <= "힣":
+        sep = _glue_llm(lt.rsplit("\n", 1)[-1][-GLUE_CONTEXT:].lstrip(),
+                        rt.split("\n", 1)[0][:GLUE_CONTEXT].rstrip())
+        if sep is not None:
+            _glue["llm"] += 1
+            if _glue["llm"] % 20 == 0:
+                print(f"  … 띄어쓰기 판단 {_glue['llm']}곳", flush=True)
+            return sep
+    _glue["rule"] += 1
+    return rule
+
+
 def tidy_md(md: str) -> str:
     """Fix two recurring OCR layout artefacts.
 
@@ -181,9 +254,15 @@ def tidy_md(md: str) -> str:
     """
     def rejoin(m):
         left, right = m.group(1), m.group(2)
-        if SENTENCE_END.search(left):
-            return left + "\n\n" + right
-        return left + glue_sep(left, right) + right
+        s = m.string
+        left_line = s[s.rfind("\n", 0, m.start(1)) + 1:m.end(1)]
+        right_line = s[m.start(2):(s.find("\n", m.start(2)) + 1 or len(s) + 1) - 1]
+        # judge by the whole lines: a footnote or heading line never runs on into the text
+        if (SENTENCE_END.search(left_line) or left_line.lstrip().startswith("<!--")
+                or re.match(r"\s*(#|!\[|\[\^|>|<!--)", right_line)):
+            return left + f"\n\n{PAGE_MARK}\n\n" + right
+        return left + decide_glue(s[max(0, m.start(1) - 30):m.end(1)],
+                                  s[m.start(2):m.end(2) + 30]) + right
     # a page number written as a footnote ('[^1]: 75'): drop the nearest preceding
     # reference '[^1]' too, then treat the definition line like a page-number heading
     for m in reversed(list(re.finditer(r"^\[\^(\w+)\]:\s*\d{1,4}\s*$", md, flags=re.M))):
@@ -216,13 +295,19 @@ def tidy_md(md: str) -> str:
             elif len(text) > 60 and re.search(r"[.?!][\"'”’)]?$|다[.?!]", text):
                 lines[i] = text
             seen.add(text)
-        if line.strip():
+        # a page-number line ('# 0', also the chunk-boundary mark) is not the line before
+        if line.strip() and not re.fullmatch(r"#{1,6}[ \t]*\d{1,4}[ \t]*", lines[i].strip()):
             prev = lines[i]
     md = "\n".join(lines)
-    # a horizontal rule at a page break inside the text (kept before a heading)
-    md = re.sub(r"^---\s*$(?=\s*\n\s*[^#\s])", "# 0", md, flags=re.M)
+    # a horizontal rule at a page break inside the text (kept before a real heading; the
+    # model draws the rule above a page's footnotes, often right before the running head)
+    md = re.sub(r"^---\s*$(?=\s*\n\s*(?:[^#\s]|#{1,6}[ \t]*\d{1,4}[ \t]*$))", "# 0", md, flags=re.M)
+    # back-to-back page-number lines (rule + running head) count as one page break
+    md = re.sub(r"^#{1,6}[ \t]*\d{1,4}[ \t]*\n(?:[ \t]*\n)*(?=#{1,6}[ \t]*\d{1,4}[ \t]*$)", "",
+                md, flags=re.M)
     md = re.sub(r"(\S+)[ \t]*\n\s*#{1,6}\s*\d{1,4}\s*\n\s*(\S+)", rejoin, md)
-    md = re.sub(r"^#{1,6}\s*\d{1,4}\s*$\n?", "", md, flags=re.M)  # leftovers at chunk edges
+    # leftovers at chunk edges: keep the page break as a mark for join_split_paragraphs
+    md = re.sub(r"^#{1,6}\s*\d{1,4}\s*$\n?", PAGE_MARK + "\n", md, flags=re.M)
     # 받침 ㅆ인 글자나 '니' 뒤에 떨어진 '다' (했 다 / 였 다 / 옵니 다)
     md = re.sub(r"([가-힣])\s+(다[.?!,”’\"']|다$)",
                 lambda m: m.group(1) + m.group(2)
@@ -273,6 +358,105 @@ def renumber_footnotes(parts: list[str]) -> list[str]:
     return out
 
 
+def merge_continued_notes(md: str) -> str:
+    """Re-attach a footnote that runs on to the next page.
+
+    On the next page the rest of the note starts without a number, so the model writes
+    it as a new, unreferenced note (and sometimes also as a body paragraph). An
+    unreferenced note right after a note that ends mid-sentence is that note's rest:
+    append it there, and drop a body paragraph that repeats it.
+    """
+    refs = set(FN_REF.findall(md))
+    lines = md.split("\n")
+    drop, prev = set(), None  # prev: index of the last footnote line seen
+    for i, line in enumerate(lines):
+        m = re.match(r"\[\^([^\]\s]+)\]:[ \t]*(.*)$", line)
+        if not m:
+            continue
+        label, body = m.group(1), m.group(2).strip()
+        p_body = lines[prev].split("]:", 1)[1].strip() if prev is not None else ""
+        if label in refs or not body or not p_body or SENTENCE_END.search(p_body):
+            prev = i
+            continue
+        lines[prev] = lines[prev].rstrip() + decide_glue(p_body, body) + body
+        drop.add(i)
+        bare = body.replace(" ", "")
+        if len(bare) >= 20:  # the same text also written as a body paragraph nearby
+            after = [k for k in range(i + 1, len(lines)) if lines[k].strip()][:3]
+            for k in [*range(prev + 1, i), *after]:
+                t = lines[k].strip()
+                if t and not re.match(r"(#|!\[|\[\^|>)", t) and difflib.SequenceMatcher(
+                        None, t.replace(" ", ""), bare, autojunk=False).ratio() >= 0.9:
+                    drop.add(k)
+    if not drop:
+        return md
+    md = "\n".join(line for k, line in enumerate(lines) if k not in drop)
+    return re.sub(r"\n{3,}", "\n\n", md)
+
+
+def join_split_paragraphs(md: str) -> str:
+    """Join a sentence that a page's footnotes cut into two paragraphs.
+
+    The notes sit at the bottom of the page, between the end of one page's text and the
+    start of the next. A paragraph that stops mid-sentence, followed only by notes and
+    then plain text, continues in that text; the notes move after the joined paragraph.
+    Plain text right after the notes with no page break in between is still on that page,
+    below its notes: if the last note stops mid-sentence, that text is the note running on
+    (written without a marker), so it joins the note. Text after a page break is the next
+    page's top, i.e. body text.
+    """
+    def is_body(b):
+        return bool(b.strip()) and not re.match(
+            r"\s*(#|!\[|\[\^|>|\||[-*+]\s|\d+\.\s|<!--|---)", b)
+
+    blocks = re.split(r"\n[ \t]*\n", md)
+    i = 0
+    while i < len(blocks):
+        b = blocks[i]
+        if is_body(b) and not SENTENCE_END.search(b.rstrip().rsplit("\n", 1)[-1]):
+            j, notes, page_break = i + 1, [], False
+            while j < len(blocks) and (blocks[j].lstrip().startswith("[^")
+                                       or blocks[j].strip() == PAGE_MARK):
+                if blocks[j].strip() == PAGE_MARK:
+                    page_break = bool(notes)  # a break after the notes
+                else:
+                    notes.append(j)
+                    page_break = False
+                j += 1
+            if notes and j < len(blocks) and is_body(blocks[j]):
+                k = notes[-1]
+                note = blocks[k].rstrip()
+                tail = re.sub(r"^\[\^[^\]\s]+\]:\s*", "", note.rsplit("\n", 1)[-1])
+                if (not page_break and "가" <= note[-1] <= "힣"
+                        and not SENTENCE_END.search(tail)):
+                    blocks[k] = note + decide_glue(note, blocks[j]) + blocks[j].lstrip()
+                    del blocks[j]
+                    continue
+                joined = b.rstrip() + decide_glue(b, blocks[j]) + blocks[j].lstrip()
+                blocks[i:j + 1] = [joined] + [blocks[n] for n in notes]
+                continue  # the joined paragraph may run on over the next page too
+        i += 1
+    return "\n\n".join(blocks)
+
+
+# Particles that never stand alone as a word. The vision model reads a print line break
+# before one as a space ('신문 을'); 이/가/도/다 can be words ('이 기간', '다 함께').
+_LONE_PARTICLE = re.compile(r"(?<=[가-힣]) (을|를|은|는|의|에|과|로)(?=[\s.,!?;:)\]”’\"'…]|$)", re.M)
+
+
+def attach_lone_particles(md: str) -> str:
+    """Attach a particle left standing alone after a word ('신문 을' → '신문을').
+
+    '은' is also a noun (silver: '정명수에게 은 일천 냥'); as a particle it follows only
+    a syllable with a final consonant, so it is attached only there.
+    """
+    def sub(m):
+        if m.group(1) == "은" and (ord(md[m.start() - 1]) - 0xAC00) % 28 == 0:
+            return m.group(0)
+        return m.group(1)
+    return _LONE_PARTICLE.sub(sub, md)
+
+
 def join_chunks(parts: list[str]) -> str:
     """Join chunk outputs; glue a paragraph that was cut at a chunk boundary.
 
@@ -280,6 +464,7 @@ def join_chunks(parts: list[str]) -> str:
     starts with plain text, the two pieces belong to the same paragraph.
     """
     out = ""
+    _glue.update(llm=0, rule=0)
     for md in renumber_footnotes(parts):
         md = md.strip()
         if not md:
@@ -291,10 +476,19 @@ def join_chunks(parts: list[str]) -> str:
         first_line = md.split("\n", 1)[0]
         if (last_line.strip() and not SENTENCE_END.search(last_line)
                 and first_line.strip() and not re.match(r"\s*(#|!\[|\[\^|[-—―]\s)", first_line)):
-            out = out.rstrip(" ") + glue_sep(out, md) + md
+            out = out.rstrip(" ") + decide_glue(out, md) + md
         else:
-            out += "\n\n" + md
-    return tidy_md(out)
+            # mark the page break; before a heading line (often the running head) use a
+            # page-number line, so tidy_md joins across it exactly as within a chunk
+            out += ("\n\n# 0\n\n" if first_line.lstrip().startswith("#")
+                    else f"\n\n{PAGE_MARK}\n\n") + md
+    # continued notes first: their duplicate body paragraph must not be joined as text
+    out = join_split_paragraphs(merge_continued_notes(tidy_md(out)))
+    out = re.sub(rf"\n*[ \t]*{PAGE_MARK}[ \t]*\n*", "\n\n", out).strip() + "\n"
+    out = attach_lone_particles(out)
+    if _glue["llm"] or _glue["rule"]:
+        print(f"   끊긴 자리 띄어쓰기: LLM {_glue['llm']}곳, 규칙 {_glue['rule']}곳")
+    return out
 
 
 def parse_pages_arg(pages: str, total: int) -> tuple[int, int]:
@@ -330,7 +524,10 @@ def main():
                         help=f"페이지당 가로 띠 수 (기본: {DEFAULT_STRIPS}, 1이면 자르지 않음)")
     parser.add_argument("--thinking", action="store_true", help="모델 thinking(추론) 켜기 (기본: 끔)")
     parser.add_argument("--api-key", default="not-needed", help="API 키 (필요한 서버만)")
+    parser.add_argument("--glue-api", default=GLUE_API_BASE,
+                        help="끊긴 자리 띄어쓰기를 판단할 텍스트 LLM 주소 ('none'이면 규칙만)")
     args = parser.parse_args()
+    set_glue_api(args.glue_api)
     keep_awake()
 
     pdf_path = Path(args.pdf_path)
