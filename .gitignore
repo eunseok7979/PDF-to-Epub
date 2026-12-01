@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.pyc
+
+# Books: source PDFs and generated EPUBs (copyright, size)
+*.pdf
+*.epub
+
+# Generated book files ("저자 - 제목" naming)
+*_chunks/
+*_chunks_fixed/
+*_images/
+*.images/
+*_crops/
+*_ocr2/
+*_review.json
+*_decisions.json
+*_book.json
+*.stage*.md
+* - *.md
+
+# Run outputs
+runs/
+output/
+
+# Debug / test artifacts
+debug_*.png
+test_*.jpg
+*_ocr_result.txt
+
+# One-off experiment scripts
+test_*.py
+varco_ocr_test*.py
+
+# Local settings
+.claude/settings.local.json
+.env
