@@ -87,7 +87,8 @@ class Review(tk.Tk):
         x = self.items[self.queue[self.pos]]
         left = sum(1 for i in self.queue if self.items[i].get("source") is None)
         done = f" — 현재 선택: {x['final']}" if x.get("final") is not None else ""
-        self.info.config(text=f"{self.pos + 1}/{len(self.queue)}  (남은 {left})  p{x.get('page', '?')}{done}")
+        whole = "  — 줄 위치를 찾지 못해 쪽 전체를 보여 줍니다" if x.get("whole_page") else ""
+        self.info.config(text=f"{self.pos + 1}/{len(self.queue)}  (남은 {left})  p{x.get('page', '?')}{done}{whole}")
         if x.get("crop"):
             crop = Path(x["crop"]) if Path(x["crop"]).is_absolute() else self.base / x["crop"]
             self.photo = tk.PhotoImage(file=str(crop))

@@ -191,6 +191,34 @@ def tidy_md(md: str) -> str:
         md = md[:m.start()] + "# 0" + md[m.end():]
         if ref >= 0 and md[ref + len(m.group(1)) + 3:ref + len(m.group(1)) + 4] != ":":
             md = md[:ref] + md[ref + len(m.group(1)) + 3:]
+    # a running head with its folio read as a heading ('# 16 | 책 제목', '# 장 제목 | 31'):
+    # remember the head text, then treat the line like a page-number heading
+    heads = set()
+
+    def folio(m):
+        heads.add(m.group(1) or m.group(2))
+        return "# 0"
+    md = re.sub(r"^#{1,6}[ \t]*(?:\d{1,4}[ \t]*\|[ \t]*([^|\n]*?)|([^|\n]*?)[ \t]*\|[ \t]*\d{1,4})[ \t]*$",
+                folio, md, flags=re.M)
+    heads = {h.strip() for h in heads if h.strip()}
+    lines = md.split("\n")
+    prev, seen = "", set()  # last non-blank line before the current one
+    for i, line in enumerate(lines):
+        m = re.match(r"#{1,6}[ \t]+(.+?)[ \t]*$", line)
+        if m:
+            text = m.group(1)
+            # the same running head without a folio: inside a paragraph, or again after
+            # its first use (the title page has the book title as a heading too)
+            if text in heads and prev and not prev.startswith("#") and (
+                    text in seen or not SENTENCE_END.search(prev.rstrip())):
+                lines[i] = "# 0"
+            # a paragraph (e.g. a numbered one: '1 스피노자 철학의 …다.') read as a heading
+            elif len(text) > 60 and re.search(r"[.?!][\"'”’)]?$|다[.?!]", text):
+                lines[i] = text
+            seen.add(text)
+        if line.strip():
+            prev = lines[i]
+    md = "\n".join(lines)
     # a horizontal rule at a page break inside the text (kept before a heading)
     md = re.sub(r"^---\s*$(?=\s*\n\s*[^#\s])", "# 0", md, flags=re.M)
     md = re.sub(r"(\S+)[ \t]*\n\s*#{1,6}\s*\d{1,4}\s*\n\s*(\S+)", rejoin, md)
@@ -203,6 +231,48 @@ def tidy_md(md: str) -> str:
     return md
 
 
+FN_REF = re.compile(r"\[\^([^\]\s]+)\](?!:)")
+FN_DEF = re.compile(r"^\[\^([^\]\s]+)\]:", re.M)
+
+
+def renumber_footnotes(parts: list[str]) -> list[str]:
+    """Give footnotes book-wide unique numbers.
+
+    Each chunk numbers its footnotes from [^1] again, so joined chunks would collide.
+    A reference whose note fell into the next chunk (the page broke between them) is
+    paired with that chunk's first unreferenced note, in order.
+    """
+    n = 0
+    carry = []  # global ids of references still waiting for their note (in order)
+    out = []
+    tok = re.compile(r"^\[\^([^\]\s]+)\]:[ \t]*(.*)$|\[\^([^\]\s]+)\](?!:)", re.M)
+    for md in parts:
+        local, pending = {}, []  # label -> id of the latest reference; ids awaiting a note
+
+        def sub(m):
+            nonlocal n
+            if m.group(3) is not None:  # a reference
+                n += 1
+                local[m.group(3)] = n
+                pending.append(n)
+                return f"[^{n}]"
+            lab, body = m.group(1), m.group(2)
+            g = local.get(lab)
+            if g in pending:            # note for a reference earlier in this chunk
+                pending.remove(g)
+            elif re.fullmatch(r"\d{1,4}", body.strip()):
+                return f"[^pg{n}]: {body}"   # a page number posing as a note: tidy_md drops it
+            elif carry:                 # note whose reference was in the previous chunk
+                g = carry.pop(0)
+            else:                       # note without any reference
+                n += 1
+                g = n
+            return f"[^{g}]: {body}"
+        out.append(tok.sub(sub, md))
+        carry += pending
+    return out
+
+
 def join_chunks(parts: list[str]) -> str:
     """Join chunk outputs; glue a paragraph that was cut at a chunk boundary.
 
@@ -210,7 +280,7 @@ def join_chunks(parts: list[str]) -> str:
     starts with plain text, the two pieces belong to the same paragraph.
     """
     out = ""
-    for md in parts:
+    for md in renumber_footnotes(parts):
         md = md.strip()
         if not md:
             continue

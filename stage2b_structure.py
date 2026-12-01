@@ -89,20 +89,34 @@ def parse_printed_toc(lines):
     Handles '눈보라-9 언 강-21', '눈보라 ······ 9', '눈보라 9', and a title and its page
     on separate lines. A bare number right after some title words is taken as its page."""
     for s, e in sections(lines):
-        if not TOC_TITLE.match(HEADING.match(lines[s]).group(2).strip("* ")):
+        # the heading may carry the running head too ('차례 | 책 제목')
+        if not any(TOC_TITLE.match(p.strip("* ")) for p in HEADING.match(lines[s]).group(2).split("|")):
             continue
-        body = " ".join(lines[s + 1:e])
-        body = re.sub(r"<[^>]+>|\*\*|\|", " ", body)
-        body = re.sub(r"[.·…‥_]{2,}", " ", body)                  # dot leaders
-        body = re.sub(r"(?<=\S)[-–—](\d{1,4})(?=\s|$)", r" \1", body)  # 눈보라-9
-        entries, words = [], []
-        for tok in body.split():
-            tok = tok.strip("-–—")
-            if re.fullmatch(r"\d{1,4}", tok) and words:
-                entries.append((" ".join(words).strip(" ·:"), int(tok)))
-                words = []
-            elif tok:
-                words.append(tok)
+        rows = []
+        for l in lines[s + 1:e]:
+            l = re.sub(r"<[^>]+>|\*\*|\|", " ", l)
+            l = re.sub(r"[.·…‥_]{2,}", " ", l)                        # dot leaders
+            l = re.sub(r"(?<=\S)[-–—](\d{1,4})(?=\s|$)", r" \1", l)    # 눈보라-9
+            l = re.sub(r"^\s*[-*+]\s+", "", l).strip()                  # list bullets
+            if not l:
+                continue
+            if re.fullmatch(r"[-–—\s]*\d{1,4}", l) and rows:            # page on its own line
+                rows[-1] += " " + l
+            else:
+                rows.append(l)
+        # read line by line: a page number must follow title words on the same line, so a
+        # leading number is a chapter number ('2 스피노자의 철학…'), and a line without a
+        # page number (an author line under an entry) is not an entry
+        entries = []
+        for row in rows:
+            words = []
+            for tok in row.split():
+                tok = tok.strip("-–—")
+                if re.fullmatch(r"\d{1,4}", tok) and words:
+                    entries.append((" ".join(words).strip(" ·:"), int(tok)))
+                    words = []
+                elif tok:
+                    words.append(tok)
         entries = [x for x in entries if re.search(r"[가-힣A-Za-z]", x[0])]
         return entries, (s, e)
     return [], None
@@ -128,20 +142,28 @@ class PageLocator:
     def line_of(self, pg, lo_line=0, hi_line=None):
         if not 1 <= pg <= len(self.doc):
             return None
-        key = H(self.page_text(pg))[:20]
-        if len(key) < 6:
-            return None
+        # the page's opening, with and without its first line (a running head that the
+        # manuscript no longer has), from the text layer and from the 2nd OCR
+        texts = [self.doc[pg - 1].get_text()]
+        if (self.ocr2 / f"p{pg:04d}.txt").exists():
+            texts.append((self.ocr2 / f"p{pg:04d}.txt").read_text(encoding="utf-8"))
+        keys = []
+        for t in texts:
+            ls = [l for l in t.splitlines() if H(l)]
+            keys += [H("".join(ls))[:20], H("".join(ls[1:]))[:20]]
+        keys = [k for k in dict.fromkeys(keys) if len(k) >= 6]
         lo = self._k(lo_line)
         hi = len(self.s) if hi_line is None else self._k(hi_line)
-        sm = difflib.SequenceMatcher(None, "", key, autojunk=False)
         best = (0.0, None)
-        for k in range(lo, max(lo + 1, hi - len(key) + 1)):
-            sm.set_seq1(self.s[k:k + len(key)])
-            if sm.real_quick_ratio() <= best[0] or sm.quick_ratio() <= best[0]:
-                continue
-            r = sm.ratio()
-            if r > best[0]:
-                best = (r, k)
+        for key in keys:
+            sm = difflib.SequenceMatcher(None, "", key, autojunk=False)
+            for k in range(lo, max(lo + 1, hi - len(key) + 1)):
+                sm.set_seq1(self.s[k:k + len(key)])
+                if sm.real_quick_ratio() <= best[0] or sm.quick_ratio() <= best[0]:
+                    continue
+                r = sm.ratio()
+                if r > best[0]:
+                    best = (r, k)
         return self.hidx[best[1]][0] if best[1] is not None and best[0] >= 0.7 else None
 
 
@@ -158,7 +180,9 @@ def page_offset(doc, toc, matched) -> int:
     heading text should sit near the top of its PDF page's text layer."""
     votes = Counter()
     for name, printed in matched:
-        for pg in range(max(1, printed - 40), min(len(doc), printed + 40) + 1):
+        near = range(max(1, printed - 40), min(len(doc), printed + 40) + 1)
+        for pg in sorted(near, key=lambda p: abs(p - printed)):  # nearest first: a short name
+            # ('스피노자') can also be in an earlier page's title or running head
             top = " ".join(doc[pg - 1].get_text().strip().split("\n")[:3])
             if H(name) and H(name) in H(top):
                 votes[pg - printed] += 1
@@ -219,12 +243,17 @@ def main():
         f = pdf.parent / ref
         if f.parent == img_dir and f.exists():
             f.unlink()
+    # the printed TOC is read before the cut: it may sit on a front page that is kept
+    # only as a page image, and its entries still give the chapters
+    toc, toc_range = parse_printed_toc(lines)
+    if toc_range:
+        toc_range = ((toc_range[0] - cut_lo, toc_range[1] - cut_lo)
+                     if cut_lo <= toc_range[0] and toc_range[1] <= cut_hi else None)
     lines = lines[cut_lo:cut_hi]
     print(f"본문 p{b0}~p{b1}: 앞 {cut_lo}줄·뒤 {len(dropped) - cut_lo}줄의 OCR 글 제외, "
           f"쪽 이미지 앞 {len(front_pages)}장·뒤 {len(back_pages)}장")
 
     # ── 2. chapters
-    toc, toc_range = parse_printed_toc(lines)
     heads = [(i, HEADING.match(l)) for i, l in enumerate(lines) if HEADING.match(l)]
     promote, insert = {}, {}
     if toc:

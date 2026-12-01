@@ -179,6 +179,51 @@ def fit(ref: str, left: str, cand: str, right: str) -> float:
     return best
 
 
+FN_REF = re.compile(r"\[\^[^\]\s]+\](?!:)")
+FN_DEF = re.compile(r"\[\^[^\]\s]+\]:")
+
+
+def keep_refs(new: str, old: str) -> str:
+    """Carry the footnote references of the replaced 8081 text over to the chosen text.
+
+    Each reference goes after the same number of non-space characters it followed in
+    the old text (clipped to the new text), e.g. '베일[^1]은' → chosen '바일은' → '바일[^1]은'."""
+    if not FN_REF.search(old) or FN_REF.search(new):
+        return new
+    out, last = new, None
+    for m in reversed(list(FN_REF.finditer(old))):
+        n = len(re.sub(r"\s", "", FN_REF.sub("", old[:m.start()])))
+        pos, seen = len(out), 0
+        for i, c in enumerate(out):
+            if seen == n:
+                pos = i
+                break
+            seen += not c.isspace()
+        if last is not None:
+            pos = min(pos, last)
+        out = out[:pos] + m.group() + out[pos:]
+        last = pos
+    return out
+
+
+def respace(text: str, like: str) -> str:
+    """Put spaces into unspaced text where an aligned, spaced reading has them.
+
+    Some scans' text layers have no spaces at all ('그는그것들을단호히'); borrowing the
+    OCR candidate's spacing makes the text layer's reading usable as a choice."""
+    bare = like.replace(" ", "")
+    gaps = {i for i, k in enumerate(j for j, c in enumerate(like) if c != " ")
+            if k > 0 and like[k - 1] == " "}  # index in bare where a space precedes
+    out = []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, text, bare, autojunk=False).get_opcodes():
+        for k in range(i1, i2):
+            j = j1 + (k - i1) if tag == "equal" else (j1 if k == i1 else None)
+            if j is not None and j in gaps and out:
+                out.append(" ")
+            out.append(text[k])
+    return "".join(out)
+
+
 class LineCropper:
     """Find a diff on the printed page through the text layer's char boxes.
 
@@ -244,6 +289,45 @@ class LineCropper:
         c0 = hidx[hs - 1] + 1 if hs > 0 else 0
         c1 = hidx[he] if he < len(hidx) else len(allc)
         return allc, c0, c1
+
+    def find_bare(self, pages, cands):
+        """Locate a candidate without its context (e.g. a footnote only one OCR read,
+        whose context comes from elsewhere on the page)."""
+        allc = [c for pg in pages for c in self.chars(pg)]
+        hidx = [i for i, c in enumerate(allc) if isH(c[0])]
+        s = "".join(allc[i][0] for i in hidx)
+        best = (0.0, 0, 0)
+        for key in (H(c) for c in cands):
+            if len(key) < 4:
+                continue
+            sm = difflib.SequenceMatcher(None, "", key, autojunk=False)
+            for i in range(0, max(1, len(s) - len(key) + 1)):
+                sm.set_seq1(s[i:i + len(key)])
+                if sm.quick_ratio() > best[0] and sm.ratio() > best[0]:
+                    best = (sm.ratio(), i, len(key))
+        r, i, n = best
+        if r < 0.8:
+            return None
+        return allc, hidx[i], hidx[min(i + n, len(hidx)) - 1] + 1
+
+    def page_crop(self, name: str, pages) -> str:
+        """Last resort: the whole page(s), side by side, when the line can't be found
+        (no text layer, or text the layer doesn't have)."""
+        from PIL import Image
+        tiles = []
+        for pg in pages:
+            page = self.doc[pg - 1]
+            pix = page.get_pixmap(dpi=max(30, int(700 / page.rect.height * 72)))
+            tiles.append(Image.frombytes("RGB", (pix.width, pix.height), pix.samples))
+        out = Image.new("RGB", (sum(t.width for t in tiles) + 16 * (len(tiles) - 1),
+                                max(t.height for t in tiles)), "white")
+        x = 0
+        for t in tiles:
+            out.paste(t, (x, 0))
+            x += t.width + 16
+        path = self.out_dir / f"{name}_page.png"
+        out.save(str(path))
+        return str(path)
 
     @staticmethod
     def tl_text(allc, c0, c1):
@@ -311,7 +395,7 @@ class LineCropper:
         return str(path)
 
 
-def build(pdf: Path, winalign_dir: Path):
+def build(pdf: Path, winalign_dir: Path, body=None):
     sys.path.insert(0, str(winalign_dir))
     import winalign  # SuperTT anchor aligner
 
@@ -323,6 +407,8 @@ def build(pdf: Path, winalign_dir: Path):
     items, missing = [], []
     for s, e, path in chunks:
         pages = list(range(s, e + 1))
+        if body and (e < body[0] or s > body[1]):
+            continue  # design pages outside the body become page images in stage2b
         if not all((ocr2 / f"p{p:04d}.txt").exists() for p in pages):
             missing.append(f"p{s}-{e}")
             continue
@@ -336,17 +422,43 @@ def build(pdf: Path, winalign_dir: Path):
         diffs = [d for region in diff_regions(a, b, res["anchors"]) for d in word_diffs(a, b, region)]
         # a passage both OCRs have, only aligned at different spots, shows up as a
         # deletion + insertion of the same text: drop such pairs
+        # (or a long passage against a word or two at both spots)
+        def long_side(d):
+            ha, hb = H(d["a"]), H(d["b"])
+            if max(len(ha), len(hb)) >= 20 and min(len(ha), len(hb)) <= 0.3 * max(len(ha), len(hb)):
+                return ("a", ha) if len(ha) > len(hb) else ("b", hb)
+            return None, ""
+
+        def similar(x, y):
+            m = sum(bl.size for bl in difflib.SequenceMatcher(None, x, y, autojunk=False).get_matching_blocks())
+            return min(len(x), len(y)) >= 0.5 * max(len(x), len(y)) and m >= 0.8 * min(len(x), len(y))
+        sides = [long_side(d) for d in diffs]
         moved = set()
-        for i, d in enumerate(diffs):
-            for j, e in enumerate(diffs):
-                if (i < j and i not in moved and j not in moved and len(H(d["a"] + d["b"])) >= 20
-                        and bool(H(d["a"])) != bool(H(e["a"])) and bool(H(d["b"])) != bool(H(e["b"]))
-                        and difflib.SequenceMatcher(None, H(d["a"] or d["b"]), H(e["a"] or e["b"]),
-                                                    autojunk=False).ratio() > 0.75):
+        for i in range(len(diffs)):
+            for j in range(i + 1, len(diffs)):
+                (si, ti), (sj, tj) = sides[i], sides[j]
+                if (si and sj and si != sj and i not in moved and j not in moved and similar(ti, tj)):
                     moved |= {i, j}
+        # footnote text the plain 2nd OCR read inline at the bottom of the page, where
+        # 8081 made it a footnote definition: not body text
+        notes = "".join(H(l) for l in b.splitlines() if FN_DEF.match(l))
+
+        def in_notes(d):
+            extra = len(H(d["a"])) - len(H(d["b"]))
+            if extra < 15 or not notes:
+                return False
+            m = sum(bl.size for bl in difflib.SequenceMatcher(None, H(d["a"]), notes,
+                                                              autojunk=False).get_matching_blocks())
+            return m >= 0.6 * extra
         for k, d in enumerate(diffs):
-            if k in moved:
+            if k in moved or FN_DEF.search(d["b"]) or in_notes(d):
+                # only 8081 writes footnotes as Markdown; the plain 2nd OCR reads the same
+                # note as '2) …' or elsewhere on the page, so a footnote definition is
+                # never replaced by it
                 continue
+            if FN_REF.search(d["b"]):
+                if H(FN_REF.sub("", d["b"])) == H(d["a"]):
+                    continue  # the only difference is the footnote reference itself
             left, right = b[max(0, d["b_start"] - 60):d["b_start"]], b[d["b_end"]:d["b_end"] + 60]
             it = dict(id=f"{path.stem}_{d['b_start']}", chunk=path.name, page=s, pages=pages,
                       a=d["a"], b=d["b"], left=left, right=right,
@@ -356,10 +468,15 @@ def build(pdf: Path, winalign_dir: Path):
                 it.update(fit_a=round(fa, 3), fit_b=round(fb, 3),
                           tl="8080" if fa > fb + TL_MARGIN else "8081" if fb > fa + TL_MARGIN else "?")
             if it.get("tl", "?") == "?":
-                found = cropper.find(pages, left, [d["a"], d["b"]], right)
+                found = (cropper.find(pages, left, [d["a"], d["b"]], right)
+                         or cropper.find_bare(pages, [d["a"], d["b"]]))
                 it["crop"] = cropper.crop(it["id"], found) if found else None
+                if not it["crop"]:
+                    it["crop"], it["whole_page"] = cropper.page_crop(it["id"], pages), True
                 if found:
                     tlt = cropper.tl_text(*found)
+                    if " " not in tlt and " " in (d["b"] or d["a"]):
+                        tlt = respace(tlt, d["b"] or d["a"])
                     if H(tlt) and H(tlt) not in (H(d["a"]), H(d["b"])):
                         it["tlt"] = tlt  # the text layer's own reading: a 3rd choice
             items.append(it)
@@ -398,6 +515,7 @@ def apply(pdf: Path):
                 # whose preceding page it skipped): put the missing text in its own
                 # paragraph before the marker instead of replacing the marker
                 new = new + "\n\n" + old
+            new = keep_refs(new, old)
             md = md[:it["b_start"]] + new + md[it["b_end"]:]
             n_changed += 1
         md = re.sub(r"[ \t]{2,}", " ", md)
@@ -415,12 +533,21 @@ def main():
     ap = argparse.ArgumentParser(description="OCR 교차 검증")
     ap.add_argument("pdf_path", type=Path)
     ap.add_argument("--apply", action="store_true", help="<책>_decisions.json 판정을 반영해 <책>.md 생성")
+    ap.add_argument("--body", help="본문 PDF 쪽 범위(예: 6-215): 범위 밖 디자인 쪽은 묻지 않음. "
+                    "<책>_book.json에 저장되어 stage2b도 씀")
     ap.add_argument("--winalign-dir", type=Path, default=DEFAULT_WINALIGN_DIR, help="winalign.py가 있는 폴더")
     args = ap.parse_args()
     if args.apply:
         apply(args.pdf_path)
     else:
-        build(args.pdf_path, args.winalign_dir)
+        body = None
+        cfg = args.pdf_path.parent / f"{args.pdf_path.stem}_book.json"
+        if args.body:
+            from stage2b_structure import body_range
+            body = body_range(args.pdf_path, fitz.open(str(args.pdf_path)), args.body)
+        elif cfg.exists():
+            body = json.loads(cfg.read_text(encoding="utf-8")).get("body")
+        build(args.pdf_path, args.winalign_dir, body)
 
 
 if __name__ == "__main__":
