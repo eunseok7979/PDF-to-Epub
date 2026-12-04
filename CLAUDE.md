@@ -32,6 +32,7 @@
 
 | 단계 | 파일 | 하는 일 |
 |---|---|---|
+| 0 | `images_to_pdf.py` | (입력이 낱장 이미지 폴더일 때만) 이미지를 숫자 순서로 PDF 하나로 묶음. 텍스트 레이어가 없어 stage1b가 거의 모두 사람에게 물음 |
 | 1 | `stage1_pdf_to_md.py` | PDF를 청크·가로 띠로 잘라 비전 LLM(8081)에 보내 Markdown 추출. 청크 결과는 `<책>_chunks/`에 저장, 재실행 시 이어서 함 |
 | 1.5 | `stage1b_crosscheck.py` + `ocr_secondary.py` + `review_gui.py` | 2차 OCR(8080)과 대조, PDF 텍스트 레이어로 판정, 남은 차이만 GUI로 사람에게 물음. `--apply`로 반영 (원본은 `<책>.stage1.md`로 보존) |
 | 2 | `stage2_extract_images.py` | Surya로 삽화 영역 감지, PyMuPDF로 잘라 이미지 링크 삽입 |
