@@ -59,7 +59,10 @@ SYSTEM_PROMPT = """당신은 스캔된 단행본 PDF를 Markdown으로 변환하
    `![IMAGE:p{페이지번호}:{설명}]()`
    - 페이지번호는 반드시 그 이미지 바로 앞에 표시된 [PAGE p번호]의 번호를 그대로 사용하세요.
    - 예시: [PAGE p57] 페이지에 지도가 있으면 → `![IMAGE:p57:중국 서부 지도]()`
-4. 각주는 본문에 [^1] 형식으로 표시하고, 각주 내용은 해당 위치 아래에 `[^1]: 내용` 형식으로 적으세요. 각주 내용을 일반 문단으로 섞지 마세요.
+4. 본문의 각주 번호는 인쇄된 번호 그대로 [^번호] 형식으로 표시하세요.
+   - 각주 내용이 **그 페이지에 실제로 인쇄되어 있을 때만** 해당 위치 아래에 `[^번호]: 내용` 형식으로 적으세요. 각주 내용을 일반 문단으로 섞지 마세요.
+   - 본문에 번호만 있고 그 페이지에 내용이 없으면(책 뒤에 모은 미주) [^번호]만 남기세요. 내용을 지어내거나 요약하거나 '생략', '내용 없음' 같은 문구를 적지 마세요.
+   - 책 뒤에 모아 둔 주(미주) 목록 페이지는 `[^번호]:` 형식을 쓰지 말고, 인쇄된 대로 `1. 내용`처럼 번호와 마침표로 시작하는 줄로 적으세요.
 5. 원본의 페이지 번호, 머리말, 꼬리말은 제외하세요.
 6. 빈 페이지는 건너뛰세요.
 7. [PAGE p번호] 라벨 자체는 출력에 포함하지 마세요. 플레이스홀더의 페이지번호에만 사용하세요.
@@ -259,7 +262,7 @@ def tidy_md(md: str) -> str:
         right_line = s[m.start(2):(s.find("\n", m.start(2)) + 1 or len(s) + 1) - 1]
         # judge by the whole lines: a footnote or heading line never runs on into the text
         if (SENTENCE_END.search(left_line) or left_line.lstrip().startswith("<!--")
-                or re.match(r"\s*(#|!\[|\[\^|>|<!--)", right_line)):
+                or re.match(r"\s*(#|!\[|\[\^|>|<!--|\d{1,4}\.\s)", right_line)):
             return left + f"\n\n{PAGE_MARK}\n\n" + right
         return left + decide_glue(s[max(0, m.start(1) - 30):m.end(1)],
                                   s[m.start(2):m.end(2) + 30]) + right
@@ -320,15 +323,33 @@ FN_REF = re.compile(r"\[\^([^\]\s]+)\](?!:)")
 FN_DEF = re.compile(r"^\[\^([^\]\s]+)\]:", re.M)
 
 
+# a note the vision model made up instead of reading it: '원문 각주 3번 내용 (생략됨)',
+# '[본문 내용 없음]', '(본문에는 각주 번호가 보이나 … 확인 불가)'
+_PLACEHOLDER_NOTE = re.compile(
+    r"^\[\^[^\]\s]+\]:[ \t]*(?=.{0,100}$)(?=.*(?:각주|주석|본문))"
+    r"(?=.*(?:생략|누락|내용\s*없음|확인\s*불가|해당합니다|포함되어\s*있지\s*않|보이나|잘려|원문\s*각주)).*\n?",
+    re.M)
+
+
+def drop_placeholder_notes(md: str) -> str:
+    """Remove note lines that only say the note text is missing (the reference stays)."""
+    return _PLACEHOLDER_NOTE.sub("", md)
+
+
 def renumber_footnotes(parts: list[str]) -> list[str]:
     """Give footnotes book-wide unique numbers.
 
     Each chunk numbers its footnotes from [^1] again, so joined chunks would collide.
     A reference whose note fell into the next chunk (the page broke between them) is
-    paired with that chunk's first unreferenced note, in order.
+    paired with that chunk's unreferenced note of the same label.
+
+    A reference that never gets a note (an endnote: its text is at the back of the
+    book) keeps its printed number as [^~N], and so does a note without a reference
+    ([^~N]: ...), so stage2b can pair endnotes with their chapter's references.
     """
     n = 0
-    carry = []  # global ids of references still waiting for their note (in order)
+    carry = []  # (global id, label) of the previous chunk's references still waiting
+    orig, resolved, dropped = {}, set(), set()
     out = []
     tok = re.compile(r"^\[\^([^\]\s]+)\]:[ \t]*(.*)$|\[\^([^\]\s]+)\](?!:)", re.M)
     for md in parts:
@@ -339,23 +360,33 @@ def renumber_footnotes(parts: list[str]) -> list[str]:
             if m.group(3) is not None:  # a reference
                 n += 1
                 local[m.group(3)] = n
+                orig[n] = m.group(3)
                 pending.append(n)
                 return f"[^{n}]"
             lab, body = m.group(1), m.group(2)
             g = local.get(lab)
+            if re.fullmatch(r"\d{1,4}", body.strip()):
+                if g in pending:        # its reference was the page number too
+                    pending.remove(g)
+                    dropped.add(g)
+                return f"[^pg{n}]: {body}"   # a page number posing as a note: tidy_md drops it
             if g in pending:            # note for a reference earlier in this chunk
                 pending.remove(g)
-            elif re.fullmatch(r"\d{1,4}", body.strip()):
-                return f"[^pg{n}]: {body}"   # a page number posing as a note: tidy_md drops it
-            elif carry:                 # note whose reference was in the previous chunk
-                g = carry.pop(0)
-            else:                       # note without any reference
-                n += 1
-                g = n
+            else:
+                c = next((c for c in carry if c[1] == lab), None)
+                if c is None:           # note without any reference
+                    return f"[^~{lab}]: {body}"
+                carry.remove(c)         # note whose reference was in the previous chunk
+                g = c[0]
+            resolved.add(g)
             return f"[^{g}]: {body}"
         out.append(tok.sub(sub, md))
-        carry += pending
-    return out
+        carry = [(g, orig[g]) for g in pending]
+
+    def fix_ref(m):
+        g = int(m.group(1))
+        return "" if g in dropped else m.group(0) if g in resolved else f"[^~{orig[g]}]"
+    return [re.sub(r"\[\^(\d+)\](?!:)", fix_ref, md) for md in out]
 
 
 def merge_continued_notes(md: str) -> str:
@@ -374,8 +405,11 @@ def merge_continued_notes(md: str) -> str:
         if not m:
             continue
         label, body = m.group(1), m.group(2).strip()
+        p_label = lines[prev][2:].split("]:", 1)[0] if prev is not None else ""
         p_body = lines[prev].split("]:", 1)[1].strip() if prev is not None else ""
-        if label in refs or not body or not p_body or SENTENCE_END.search(p_body):
+        # [^~63]: then [^~64]: is the next note of a list (endnotes), not a continuation
+        nxt = re.fullmatch(r"~(\d+)", label) and p_label == f"~{int(label[1:]) - 1}"
+        if label in refs or nxt or not body or not p_body or SENTENCE_END.search(p_body):
             prev = i
             continue
         lines[prev] = lines[prev].rstrip() + decide_glue(p_body, body) + body
@@ -465,7 +499,7 @@ def join_chunks(parts: list[str]) -> str:
     """
     out = ""
     _glue.update(llm=0, rule=0)
-    for md in renumber_footnotes(parts):
+    for md in renumber_footnotes([drop_placeholder_notes(p) for p in parts]):
         md = md.strip()
         if not md:
             continue
@@ -475,7 +509,7 @@ def join_chunks(parts: list[str]) -> str:
         last_line = out.rsplit("\n", 1)[-1]
         first_line = md.split("\n", 1)[0]
         if (last_line.strip() and not SENTENCE_END.search(last_line)
-                and first_line.strip() and not re.match(r"\s*(#|!\[|\[\^|[-—―]\s)", first_line)):
+                and first_line.strip() and not re.match(r"\s*(#|!\[|\[\^|[-—―]\s|\d{1,4}\.\s)", first_line)):
             out = out.rstrip(" ") + decide_glue(out, md) + md
         else:
             # mark the page break; before a heading line (often the running head) use a

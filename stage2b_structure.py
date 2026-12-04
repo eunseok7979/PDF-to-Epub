@@ -10,6 +10,9 @@ stage2가 끝난 <책>.md를 PDF와 맞대어 EPUB에 맞는 구조로 고친다
   차례 쪽 자체는 뺀다 (EPUB 목차가 대신). 차례가 없으면 원고의 제목 단계를 그대로 쓴다.
 - 표제지: 본문 앞부분에 제목만 있는 h1(반표제지·속표지 OCR)을 지운다. 앞 디자인 쪽 이미지가
   없으면 판권 쪽의 저자·출판사로 속표지를 만든다. 판권 쪽 제목은 '판권'으로 바꾼다.
+- 미주: 책 뒤 '주' 장의 장별 주 목록을 본문의 미주 번호([^~N], stage1이 남김)와 짝지어
+  각 장 끝의 각주로 옮긴다. 장 번호('제3장'/'3장')·제목·번호 범위로 짝짓고, 짝을 못 찾은
+  번호는 위첨자 숫자로, 쓰이지 않은 주는 '주' 장에 남긴다.
 
 사용법:
     python stage2b_structure.py "책이름.pdf"                 # 본문 범위를 물어봄 (저장된 값이 있으면 사용)
@@ -194,6 +197,192 @@ def page_offset(doc, toc, matched) -> int:
     return off
 
 
+# ── 미주 ──────────────────────────────────────────────
+# the notes section title, also the repeats the OCR invents on its later pages
+# ('주', '미주', '주석 (각주)', '## [주석]', '주석 및 참고문헌 (Notes and Bibliography)')
+NOTE_HEAD = re.compile(r"^[\[(]?\s*(주|미주|주석|각주|notes?)\s*[\])]?(\s|$|\(|및)", re.I)
+# one note of the list: '1. 본문', '85 본문', or the footnote form stage1 left ('[^~62]: 본문')
+NOTE_LINE = re.compile(r"^\s*(?:[-*+]\s+)?(?:\[\^~?(\d{1,4})\]:|(\d{1,4})(?:[.)]\s*|\s+))(\S.*)$")
+ENDNOTE_REF = re.compile(r"\[\^~(\d{1,4})\](?!:)")
+CHAPTER_NO = re.compile(r"(?:제\s*)?(\d{1,2})\s*장")
+
+
+def read_note_groups(lines, s0):
+    """Note groups (one per chapter) of the notes section that starts at heading s0.
+
+    Returns (groups, end, consumed): each group {'title', 'notes': {n: text}, 'order'},
+    the line where the section ends, and the lines it consists of."""
+    groups, cur, consumed = [], None, {s0}
+    j = s0 + 1
+    while j < len(lines):
+        l = lines[j]
+        h = HEADING.match(l)
+        if h:
+            t = h.group(2).strip("* ")
+            if NOTE_HEAD.match(t):  # the section title again, on a later page
+                consumed.add(j)
+            else:
+                k = next((k for k in range(j + 1, len(lines)) if lines[k].strip()), None)
+                if k is None or not NOTE_LINE.match(lines[k]):
+                    break           # a heading not followed by notes: the next part of the book
+                cur = {"title": t, "notes": {}, "order": []}
+                groups.append(cur)
+                consumed.add(j)
+        elif not l.strip():
+            consumed.add(j)
+        else:
+            m = NOTE_LINE.match(l)
+            num = int(m.group(1) or m.group(2)) if m else None
+            last = cur["order"][-1] if cur and cur["order"] else None
+            if num is not None and (last is None or last < num <= last + 3):
+                if cur is None:
+                    cur = {"title": None, "notes": {}, "order": []}
+                    groups.append(cur)
+                cur["notes"][num] = m.group(3).strip()
+                cur["order"].append(num)
+                consumed.add(j)
+            elif num is not None and num <= 3 and last is not None:
+                # numbering starts again without a heading: the next chapter's notes
+                cur = {"title": None, "notes": {num: m.group(3).strip()}, "order": [num]}
+                groups.append(cur)
+                consumed.add(j)
+            elif last is not None and not l.startswith(("![", "<")):
+                cur["notes"][last] += " " + l.strip()  # the note runs on to another line
+                consumed.add(j)
+        j += 1
+    return [g for g in groups if g["order"]], j, consumed
+
+
+def link_endnotes(text: str) -> str:
+    """Pair endnote references [^~N] with the notes at the back of the book.
+
+    Each chapter's notes become footnotes at the end of that chapter (stage3 turns
+    every chapter into its own file, so the notes must sit in the same chapter).
+    Chapters and note groups are paired by chapter number ('제3장' / '3장'), by
+    title, or else in order, and only if the reference numbers fit the group.
+    Notes left unpaired stay in the notes section; references left unpaired become
+    plain superscript numbers."""
+    lines = text.split("\n")
+    s0 = next((i for i, l in enumerate(lines) if i > len(lines) * 0.4 and HEADING.match(l)
+               and NOTE_HEAD.match(HEADING.match(l).group(2).strip("* "))
+               and read_note_groups(lines, i)[0]), None)
+    linked = 0
+    if s0 is not None:
+        groups, end, consumed = read_note_groups(lines, s0)
+        # body chapters before the notes, split where the reference numbers start over
+        h1 = [i for i, l in enumerate(lines[:s0]) if re.match(r"^#\s", l)]
+        chapters = [(s, (h1[k + 1] if k + 1 < len(h1) else s0)) for k, s in enumerate(h1)]
+        segments = []  # (chapter index, [(line, occurrence, num)], chapter number, own?)
+        cur_no = None  # number of the latest '제N장' heading: a section under it shares it
+        for c, (s, e) in enumerate(chapters):
+            m = CHAPTER_NO.search(HEADING.match(lines[s]).group(2))
+            own = m is not None
+            cur_no = m.group(1) if m else cur_no
+            seg, prev, no = [], None, cur_no
+            for i in range(s, e):
+                for k, m in enumerate(ENDNOTE_REF.finditer(lines[i])):
+                    num = int(m.group(1))
+                    if prev is not None and num < prev and num <= 3 and seg:
+                        # numbers start over: the next chapter, whose heading the OCR lost
+                        segments.append((c, seg, no, own))
+                        cur_no = str(int(cur_no) + 1) if cur_no else None
+                        seg, no, own = [], cur_no, False
+                    seg.append((i, k, num))
+                    prev = num
+            if seg:
+                segments.append((c, seg, no, own))
+        # pair segments with groups for the whole book at once (a greedy choice goes wrong
+        # where two chapters' numbers overlap): groups never go backwards, and two
+        # segments share a group only if the numbering runs on from one to the next.
+        # Score = references explained, plus a bonus where the chapter number or title agrees.
+        # A chapter whose own title has another number than the group's never pairs with it;
+        # a section that only inherits another number (from the '제N장' before it) rarely does.
+        def gain(i, g):
+            c, seg, no, own = segments[i]
+            nums = [n for _, _, n in seg]
+            hit = sum(n in groups[g]["notes"] for n in nums)
+            if hit < 0.3 * len(nums):
+                return None
+            title, gt = HEADING.match(lines[chapters[c][0]]).group(2), groups[g]["title"] or ""
+            gno = CHAPTER_NO.search(gt)
+            if no and gno and gno.group(1) != no:
+                if own:
+                    return None
+                hit *= 0.2
+            bonus = 5 if (no and gno and gno.group(1) == no) or \
+                (gt and similar(title, gt) >= 0.75) else 0
+            return hit + bonus
+        first = [segments[i][1][0][2] for i in range(len(segments))]
+        last = [segments[i][1][-1][2] for i in range(len(segments))]
+        best = {}  # (segment, group) -> (score, previous (segment, group) or None)
+        for i in range(len(segments)):
+            for g in range(len(groups)):
+                v = gain(i, g)
+                if v is None:
+                    continue
+                prev = (0, None)
+                for (j, h), (sc, _) in best.items():
+                    if j < i and (h < g or (h == g and first[i] > last[j])) and sc > prev[0]:
+                        prev = (sc, (j, h))
+                best[(i, g)] = (prev[0] + v, prev[1])
+        pairs = []
+        node = max(best, key=lambda k: best[k][0]) if best else None
+        while node is not None:
+            i, g = node
+            pairs.append((segments[i][0], segments[i][1], g))
+            node = best[node][1]
+        pairs.reverse()
+        # rewrite the references and collect each chapter's notes
+        sub = {}             # (line, occurrence) -> new label
+        defs = {}            # chapter -> [(label, text)]
+        used = set()         # (group, num)
+        for c, seg, g in pairs:
+            for i, k, n in seg:
+                if n in groups[g]["notes"]:
+                    lab = f"{g + 1}-{n}"
+                    sub[(i, k)] = lab
+                    if (g, n) not in used:
+                        used.add((g, n))
+                        defs.setdefault(c, []).append((lab, groups[g]["notes"][n]))
+        linked = len(sub)
+        for i in {i for i, _ in sub}:
+            count = iter(range(len(lines[i])))
+
+            def repl(m, i=i, count=count):
+                k = next(count)  # the occurrence index, as in the ENDNOTE_REF scan above
+                return f"[^{sub[(i, k)]}]" if (i, k) in sub else m.group(0)
+            lines[i] = ENDNOTE_REF.sub(repl, lines[i])
+        # the notes section keeps only the notes no reference points to
+        left = []
+        for g, grp in enumerate(groups):
+            rest = [n for n in grp["order"] if (g, n) not in used]
+            if rest:
+                left += ([f"## {grp['title']}", ""] if grp["title"] else []) \
+                    + [f"{n}. {grp['notes'][n]}" for n in rest] + [""]
+        section = ([lines[s0], ""] + left) if left else []
+        keep_mid = [l for j, l in enumerate(lines[s0 + 1:end], s0 + 1) if j not in consumed]
+        new = []
+        for c, (s, e) in enumerate(chapters):
+            body = lines[s:e]
+            while body and not body[-1].strip():
+                body.pop()
+            new += body + [""]
+            if c in defs:
+                new += [f"[^{lab}]: {t}" for lab, t in defs[c]] + [""]
+        lines = lines[:chapters[0][0] if chapters else s0] + new + section + keep_mid + lines[end:]
+        unused = sum(len(g["order"]) for g in groups) - len(used)
+        print(f"미주: 장 {len(groups)}묶음 중 {len({g for _, _, g in pairs})}묶음을 본문과 짝지음, "
+              f"번호 {linked}곳 연결, 쓰이지 않은 주 {unused}개는 주 장에 남김")
+    text = "\n".join(lines)
+    rest = len(ENDNOTE_REF.findall(text))
+    if rest:
+        print(f"  짝을 못 찾은 미주 번호 {rest}곳은 위첨자 숫자로 둡니다")
+    text = ENDNOTE_REF.sub(lambda m: f"<sup>{m.group(1)}</sup>", text)
+    # notes without a reference (stage1 kept them as [^~N]:) need unique labels
+    k = iter(range(1, 100000))
+    return re.sub(r"^\[\^~\d+\]:", lambda m: f"[^o{next(k)}]:", text, flags=re.M)
+
+
 def page_images(doc, pages, img_dir, label):
     out = []
     for pg in pages:
@@ -353,7 +542,7 @@ def main():
         out.append(l)
     if back_pages:
         out += ["", "# 뒤표지", ""] + page_images(doc, back_pages, img_dir, "뒷부분")
-    text = re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip() + "\n"
+    text = re.sub(r"\n{3,}", "\n\n", link_endnotes("\n".join(out))).strip() + "\n"
     md_path.write_text(text, encoding="utf-8")
     chapters = [HEADING.match(l).group(2) for l in text.split("\n") if re.match(r"^#\s", l)]
     print(f"장(h1) {len(chapters)}개, 내린 제목 {n_demote}개 → {md_path.name} (입력: {src.name})")
