@@ -485,7 +485,7 @@ def join_chunks(parts: list[str]) -> str:
     # continued notes first: their duplicate body paragraph must not be joined as text
     out = join_split_paragraphs(merge_continued_notes(tidy_md(out)))
     out = re.sub(rf"\n*[ \t]*{PAGE_MARK}[ \t]*\n*", "\n\n", out).strip() + "\n"
-    out = attach_lone_particles(out)
+    out = re.sub(r"\n{3,}", "\n\n", attach_lone_particles(out))
     if _glue["llm"] or _glue["rule"]:
         print(f"   끊긴 자리 띄어쓰기: LLM {_glue['llm']}곳, 규칙 {_glue['rule']}곳")
     return out
